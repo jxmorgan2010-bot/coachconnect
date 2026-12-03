@@ -1,5 +1,5 @@
 import { prisma } from "@/lib/prisma";
-import { Prisma, type Sport } from "@/generated/prisma/client";
+import type { Sport } from "@/generated/prisma/client";
 import { calculateBundlePricing, BUNDLE_DISCOUNT_PERCENT } from "@/lib/bundles";
 import { SPORTS } from "@/lib/sports";
 import { isPackageIntent, type DeliveryResult, type PackageIntent } from "@/lib/packageIntent";
@@ -11,13 +11,16 @@ import { isPackageIntent, type DeliveryResult, type PackageIntent } from "@/lib/
  * first one made: SessionPackage.stripePaymentIntentId is unique.
  */
 
+/** The tables this reads and writes. Tests pass their own; everything else uses the app database. */
+type Db = Pick<typeof prisma, "sessionPackage" | "parentProfile" | "coachProfile">;
+
 const wholeNumber = (value: string | undefined): number | null => (value && /^\d+$/.test(value) ? Number(value) : null);
 
-export async function deliverPackage(intent: PackageIntent): Promise<DeliveryResult> {
+export async function deliverPackage(intent: PackageIntent, db: Db = prisma): Promise<DeliveryResult> {
   const m = intent.metadata;
   if (!m || !isPackageIntent(m)) return { status: "NOT_A_PACKAGE" };
 
-  const existing = await prisma.sessionPackage.findUnique({ where: { stripePaymentIntentId: intent.id }, select: { id: true } });
+  const existing = await db.sessionPackage.findUnique({ where: { stripePaymentIntentId: intent.id }, select: { id: true } });
   if (existing) return { status: "EXISTING", packageId: existing.id };
 
   if (intent.status !== "succeeded") return { status: "NOT_PAID" };
@@ -31,8 +34,8 @@ export async function deliverPackage(intent: PackageIntent): Promise<DeliveryRes
     return { status: "UNDELIVERABLE", reason: "its sport or length is missing" };
   }
   const [parent, coach] = await Promise.all([
-    prisma.parentProfile.findUnique({ where: { id: m.parentProfileId }, select: { id: true } }),
-    prisma.coachProfile.findUnique({ where: { id: m.coachProfileId }, select: { id: true, hourlyRateCents: true } }),
+    db.parentProfile.findUnique({ where: { id: m.parentProfileId }, select: { id: true } }),
+    db.coachProfile.findUnique({ where: { id: m.coachProfileId }, select: { id: true, hourlyRateCents: true } }),
   ]);
   if (!parent) return { status: "UNDELIVERABLE", reason: "the parent's account is gone" };
   if (!coach) return { status: "UNDELIVERABLE", reason: "the coach's account is gone" };
@@ -52,7 +55,7 @@ export async function deliverPackage(intent: PackageIntent): Promise<DeliveryRes
   }
 
   try {
-    const pkg = await prisma.sessionPackage.create({
+    const pkg = await db.sessionPackage.create({
       data: {
         parentProfileId: parent.id,
         coachProfileId: coach.id,
@@ -67,11 +70,11 @@ export async function deliverPackage(intent: PackageIntent): Promise<DeliveryRes
     });
     return { status: "CREATED", packageId: pkg.id };
   } catch (err) {
-    // The other caller made it between the check above and this write.
-    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
-      const made = await prisma.sessionPackage.findUnique({ where: { stripePaymentIntentId: intent.id }, select: { id: true } });
-      if (made) return { status: "EXISTING", packageId: made.id };
-    }
+    // Most likely the other caller made it between the check above and this write. Look again
+    // rather than read the error: a local database file reports a duplicate as P2002, but Turso
+    // (production) sends it without the code Prisma needs, so it arrives as P2039 or P2010.
+    const made = await db.sessionPackage.findUnique({ where: { stripePaymentIntentId: intent.id }, select: { id: true } });
+    if (made) return { status: "EXISTING", packageId: made.id };
     throw err;
   }
 }

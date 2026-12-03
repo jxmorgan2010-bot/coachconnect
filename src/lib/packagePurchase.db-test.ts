@@ -17,9 +17,12 @@ if (process.env.PACKAGE_PURCHASE_DB_TEST !== "1" || !url.startsWith("file:") || 
   throw new Error("Refusing to run: set PACKAGE_PURCHASE_DB_TEST=1 and point DATABASE_URL at a scratch copy (not dev.db).");
 }
 
+import Stripe from "stripe";
+import { Prisma } from "@/generated/prisma/client";
 import { prisma } from "./prisma";
 import { deliverPackage } from "./packagePurchase";
 import { packageMetadata, type PackageIntent } from "./packageIntent";
+import { handleStripeWebhook } from "./stripeWebhook";
 import { calculateBundlePricing } from "./bundles";
 
 const RATE = 4000;
@@ -86,6 +89,104 @@ test("delivered twice, or by browser and webhook at the same moment: one package
   assert.equal(results.filter((r) => r.status === "CREATED").length, 1);
   assert.equal(results.filter((r) => r.status === "EXISTING").length, 4);
   assert.equal(await count(racing.id), 1);
+});
+
+type Db = NonNullable<Parameters<typeof deliverPackage>[1]>;
+
+/**
+ * The scratch database, with two changes that make it behave like a race on production. Each
+ * racer gets its own connection (`as(...)`) sharing one starting line:
+ * - The first lookup of "is there a package for this payment?" by every racer waits for the
+ *   others, so all of them see none before any of them writes.
+ * - The loser's write waits a moment, so the winner is chosen, not left to chance.
+ * - A duplicate write is reported the way Turso reports it. A local database file says P2002;
+ *   Turso's network protocol leaves out the code Prisma needs, so Prisma says P2039 (or P2010).
+ */
+function productionRace(racers: number) {
+  let arrived = 0;
+  let release!: () => void;
+  const allChecked = new Promise<void>((resolve) => (release = resolve));
+  return (opts: { writeLate?: boolean; failWrite?: Error } = {}): Db => {
+    let checked = false;
+    const sessionPackage = {
+      findUnique: async (args: Prisma.SessionPackageFindUniqueArgs) => {
+        const found = await prisma.sessionPackage.findUnique(args);
+        if (!checked && racers > 0) {
+          checked = true;
+          if (++arrived === racers) release();
+          await allChecked;
+        }
+        return found;
+      },
+      create: async (args: Prisma.SessionPackageCreateArgs) => {
+        if (opts.failWrite) throw opts.failWrite;
+        if (opts.writeLate) await new Promise((resolve) => setTimeout(resolve, 100));
+        try {
+          return await prisma.sessionPackage.create(args);
+        } catch (err) {
+          if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+            throw new Prisma.PrismaClientKnownRequestError(
+              "Database error. Code: `N/A`. Message: `SQLITE_CONSTRAINT: SQLite error: UNIQUE constraint failed: SessionPackage.stripePaymentIntentId`",
+              { code: "P2039", clientVersion: Prisma.prismaVersion.client },
+            );
+          }
+          throw err;
+        }
+      },
+    };
+    return { parentProfile: prisma.parentProfile, coachProfile: prisma.coachProfile, sessionPackage } as unknown as Db;
+  };
+}
+
+const SECRET = "whsec_race_test";
+function signedEvent(intent: PackageIntent) {
+  const body = JSON.stringify({
+    id: `evt_${randomUUID()}`,
+    object: "event",
+    type: "payment_intent.succeeded",
+    data: { object: { id: intent.id, object: "payment_intent", metadata: intent.metadata } },
+  });
+  return { body, signature: Stripe.webhooks.generateTestHeaderString({ payload: body, secret: SECRET }) };
+}
+
+for (const winner of ["browser", "webhook"] as const) {
+  test(`browser confirm and Stripe's webhook at the same moment on production's database, ${winner} saves first: both succeed, one package, one email`, async () => {
+    const { coach, parent } = await people();
+    const intent = paid(parent.id, coach.id);
+    const as = productionRace(2);
+    const emails: string[] = [];
+    const { body, signature } = signedEvent(intent);
+
+    const [browser, webhook] = await Promise.all([
+      // POST /api/packages: the browser, right after the card went through. Its route emails on CREATED.
+      deliverPackage(intent, as({ writeLate: winner === "webhook" })).then((r) => {
+        if (r.status === "CREATED") emails.push(r.packageId);
+        return r;
+      }),
+      // POST /api/stripe/webhook: Stripe saying the same payment succeeded.
+      handleStripeWebhook(body, signature, {
+        secret: SECRET,
+        retrieveIntent: async () => intent,
+        deliver: (i) => deliverPackage(i, as({ writeLate: winner === "browser" })),
+        onDelivered: (id) => emails.push(id),
+      }),
+    ]);
+
+    assert.equal(webhook.httpStatus, 200, `webhook answered ${JSON.stringify(webhook.body)}`);
+    assert.equal(webhook.body.result, winner === "webhook" ? "CREATED" : "EXISTING");
+    assert.equal(browser.status, winner === "browser" ? "CREATED" : "EXISTING");
+    const pkg = await prisma.sessionPackage.findUniqueOrThrow({ where: { stripePaymentIntentId: intent.id } });
+    assert.ok("packageId" in browser && browser.packageId === pkg.id, "the browser is sent to the package that exists");
+    assert.deepEqual(emails, [pkg.id], 'one "package ready" email');
+    assert.equal(await count(intent.id), 1);
+  });
+}
+
+test("a write that fails for another reason, with no package made, is still an error", async () => {
+  const { coach, parent } = await people();
+  const intent = paid(parent.id, coach.id);
+  await assert.rejects(deliverPackage(intent, productionRace(0)({ failWrite: new Error("database is down") })), /database is down/);
+  assert.equal(await count(intent.id), 0);
 });
 
 test("the coach changing their rate after payment doesn't matter: the package is what was paid for", async () => {
