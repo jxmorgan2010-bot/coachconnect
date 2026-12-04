@@ -7,7 +7,10 @@
  *
  * The scratch copy needs prisma/sql/2026-11-12-teen-interest-list.sql applied first.
  * Not matched by `npm test` (*.test.ts), so the normal suite never touches a database.
+ *
+ * The database reports errors the way production's (Turso) does: see tursoLikePrisma.db-helper.ts.
  */
+import { soon, startingLine } from "./tursoLikePrisma.db-helper"; // first: it sets up the database client
 import { beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -70,6 +73,19 @@ test("after 24 hours a repeat signup gets a new link and the old one stops worki
   assert.equal(await findByRemoveToken(first.removeToken!), null);
   assert.deepEqual(await findByRemoveToken(later.removeToken!), { email: "maya@example.com" });
   assert.equal(await prisma.teenInterestEntry.count(), 1);
+});
+
+test("the same new signup submitted twice at the same moment on production's database: both succeed, one entry, one email", async () => {
+  // Both look for an entry with this email before either saves one.
+  const line = startingLine(2, (sql) => sql.includes("TeenInterestEntry") && !!sql.split("WHERE")[1]?.includes("email"));
+  const results = await Promise.all([joinTeenInterestList(input, NOW), soon(() => joinTeenInterestList(input, NOW))]);
+  assert.ok(line.crossed(), "both looked for the email before either saved it");
+
+  const entries = await prisma.teenInterestEntry.findMany();
+  assert.equal(entries.length, 1);
+  const links = results.map((r) => r.removeToken).filter((t): t is string => !!t);
+  assert.equal(links.length, 1, "one confirmation email");
+  assert.equal(entries[0].removeTokenHash, hashRemoveToken(links[0]), "the emailed link removes the entry");
 });
 
 test("removal deletes the entry once; bad or reused tokens do nothing", async () => {

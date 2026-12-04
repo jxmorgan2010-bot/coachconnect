@@ -2,7 +2,7 @@ import { randomBytes } from "crypto";
 import { prisma } from "@/lib/prisma";
 import { getStripe } from "@/lib/stripe";
 import { awardPoints, POINTS_REFERRAL_SIGNUP } from "@/lib/points";
-import { Prisma, type ReferralOutcome } from "@/generated/prisma/client";
+import type { ReferralOutcome } from "@/generated/prisma/client";
 
 // Given to both parents once the referred parent's first session is completed and paid. It is
 // stored on each parent profile as it is earned, so changing it never alters credit already
@@ -93,9 +93,14 @@ export async function settleReferral(bookingId: string, lookups: CardLookups = s
   try {
     return await recordReferralOutcome({ parentId: parent.id, referrerId: referrer.id, bookingId: booking.id, outcome, fingerprint });
   } catch (err) {
-    // Another account with the same card was granted between the check above and this write.
-    if (outcome === "GRANTED" && err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
-      return recordReferralOutcome({ parentId: parent.id, referrerId: referrer.id, bookingId: booking.id, outcome: "DUPLICATE_CARD", fingerprint });
+    // Most likely another account with the same card was granted between the check above and
+    // this write. Look again rather than read the error: a local database file reports the
+    // duplicate as P2002, but Turso (production) sends it without the code Prisma needs.
+    if (outcome === "GRANTED") {
+      const holder = await prisma.referralReward.findUnique({ where: { cardFingerprint: fingerprint }, select: { referredParentId: true } });
+      if (holder && holder.referredParentId !== parent.id) {
+        return recordReferralOutcome({ parentId: parent.id, referrerId: referrer.id, bookingId: booking.id, outcome: "DUPLICATE_CARD", fingerprint });
+      }
     }
     throw err;
   }

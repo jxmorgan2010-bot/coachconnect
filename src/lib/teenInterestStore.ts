@@ -70,8 +70,12 @@ export async function joinTeenInterestList(input: TeenInterestInput, now = new D
       data: { ...fields, email, removeTokenHash: tokenHash, confirmationSentAt: now },
     });
   } catch (err) {
-    // Two submissions at once: the other one created it, so take the update path.
-    if ((err as { code?: string })?.code === "P2002" && !retried) return joinTeenInterestList(input, now, true);
+    // Most likely two submissions at once and the other one created it: then take the update
+    // path. Look again rather than read the error: a local database file reports the duplicate as
+    // P2002, but Turso (production) sends it without the code Prisma needs.
+    if (!retried && (await prisma.teenInterestEntry.findUnique({ where: { email }, select: { id: true } }))) {
+      return joinTeenInterestList(input, now, true);
+    }
     throw err;
   }
   return { removeToken: token };
