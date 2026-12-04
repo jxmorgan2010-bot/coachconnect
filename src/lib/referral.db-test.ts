@@ -8,7 +8,10 @@
  * The scratch copy needs prisma/sql/2026-10-28-referral-rewards.sql applied first. Stripe is
  * replaced by fake card lookups, so no Stripe key is used.
  * Not matched by `npm test` (*.test.ts), so the normal suite never touches a database.
+ *
+ * The database reports errors the way production's (Turso) does: see tursoLikePrisma.db-helper.ts.
  */
+import { soon, startingLine } from "./tursoLikePrisma.db-helper"; // first: it sets up the database client
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "crypto";
@@ -164,6 +167,35 @@ test("a second account paying with the same card gets nothing, and neither does 
   const later = await completedBooking(second.id, coach.id, { pm: `pm_${randomUUID()}`, fingerprint: `fp_${randomUUID()}` });
   assert.equal(await settleReferral(later.id, lookups), null);
   assert.equal(await credit(second.id), 0);
+});
+
+test("two accounts on the same card, settled at the same moment on production's database: one granted, one duplicate", async () => {
+  const coach = await makeCoach();
+  const card = `fp_${randomUUID()}`;
+  const firstReferrer = await makeParent();
+  const secondReferrer = await makeParent();
+  const first = await signUpWithCode(firstReferrer.referralCode);
+  const second = await signUpWithCode(secondReferrer.referralCode);
+  const firstBooking = await completedBooking(first.id, coach.id, { pm: `pm_${randomUUID()}`, fingerprint: card });
+  const secondBooking = await completedBooking(second.id, coach.id, { pm: `pm_${randomUUID()}`, fingerprint: card });
+
+  // Both check "has this card earned a reward?" before either records one.
+  const line = startingLine(2, (sql) => sql.includes("ReferralReward") && !!sql.split("WHERE")[1]?.includes("cardFingerprint"));
+  const outcomes = await Promise.all([settleReferral(firstBooking.id, lookups), soon(() => settleReferral(secondBooking.id, lookups))]);
+  assert.ok(line.crossed(), "both checked the card before either recorded a reward");
+
+  assert.deepEqual([...outcomes].sort(), ["DUPLICATE_CARD", "GRANTED"]);
+  const [winner, loser] = outcomes[0] === "GRANTED" ? [[first, firstReferrer], [second, secondReferrer]] : [[second, secondReferrer], [first, firstReferrer]];
+  assert.deepEqual(
+    [await credit(winner[0].id), await credit(winner[1].id), await credit(loser[0].id), await credit(loser[1].id)],
+    [REFERRAL_BONUS_CENTS, REFERRAL_BONUS_CENTS, 0, 0],
+  );
+  assert.equal(await prisma.pointsTransaction.count({ where: { parentProfileId: winner[1].id } }), 1);
+  assert.equal(await prisma.pointsTransaction.count({ where: { parentProfileId: loser[1].id } }), 0);
+  for (const p of [first, second]) {
+    assert.equal((await prisma.parentProfile.findUniqueOrThrow({ where: { id: p.id } })).referralPending, false, "decided, not left pending");
+  }
+  assert.equal(await prisma.referralReward.count({ where: { cardFingerprint: card } }), 1);
 });
 
 test("a parent can't refer themselves with a second account on their own card", async () => {
